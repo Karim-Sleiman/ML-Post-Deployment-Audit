@@ -94,11 +94,12 @@ def hd95(a: np.ndarray, e: np.ndarray, spacing) -> float:
     return float(max(np.percentile(d_a_to_e, 95), np.percentile(d_e_to_a, 95)))
 
 
-def case_metrics(pid: str) -> dict:
+def case_metrics(pid: str, auto_dir: Path | None = None) -> dict:
+    """auto_dir: folder of the automatic masks (default: the provided ones; scorers.py passes others)."""
     row = {"patient_id": pid, "hd95": math.nan, "dice_recomputed": math.nan,
            "auto_empty": None, "expert_empty": None, "metric_error": ""}
     try:
-        a, spacing = load_nifti(ROOT / "segmentations" / "automatic" / f"{pid}.nii.gz")
+        a, spacing = load_nifti((auto_dir or ROOT / "segmentations" / "automatic") / f"{pid}.nii.gz")
         e, spacing_e = load_nifti(ROOT / "segmentations" / "expert" / f"{pid}.nii.gz")
         a, e = a > 0.5, e > 0.5
         if a.shape != e.shape:

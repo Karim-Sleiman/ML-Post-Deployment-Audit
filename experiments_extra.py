@@ -59,14 +59,15 @@ SETTING = f"Dice rule (DSC $<$ 0.9 = failed), $\\alpha = {ALPHA}$, $\\delta = {D
 
 
 # --------------------------------------------------------------------------- per split
-def run_split(seed: int, df: pd.DataFrame) -> dict[str, list[dict]]:
+def run_split(seed: int, df: pd.DataFrame, rule: str = RULE, scorer: str = "logistic") -> dict[str, list[dict]]:
+    """rule and scorer options are used by scorers.py; the defaults are this script's setting."""
     from scorer import fit, score
     from splits import split_column, split_ispy2
 
-    d = df.dropna(subset=[RULE]).reset_index(drop=True)
-    split = split_column(d, split_ispy2(d, RULE, seed)).to_numpy()
-    s = score(fit(d[split == "train"], RULE), d)
-    y = d[RULE].astype(int).to_numpy()                       # 1 = failed (NP class 0)
+    d = df.dropna(subset=[rule]).reset_index(drop=True)
+    split = split_column(d, split_ispy2(d, rule, seed)).to_numpy()
+    s = score(fit(d[split == "train"], rule, scorer), d)
+    y = d[rule].astype(int).to_numpy()                       # 1 = failed (NP class 0)
     coll = d["collection"].to_numpy()
     cal, test = split == "calibration", split == "test"
     cal_bad = s[cal & (y == 1)]

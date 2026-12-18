@@ -33,7 +33,7 @@ from skimage.filters import threshold_otsu
 from skimage.measure import marching_cubes, mesh_surface_area
 
 from config import DATABASE as DEFAULT_ROOT, OUTPUT_DIR
-from data import MamaMiaDataset
+from data import MamaMiaDataset, load_nifti
 
 RING_MM = 3.0
 EPS = 1e-2  # added to scaled P0 (P0 / p99(P0)) in relative enhancement
@@ -175,6 +175,7 @@ def compute_features(p0: np.ndarray, p1: np.ndarray, mask: np.ndarray, spacing,
 
 # --------------------------------------------------------------------------- dataset run
 _DS: MamaMiaDataset | None = None
+_MASK_DIR: Path | None = None   # --masks: read <PID>.nii.gz from here instead of the provided automatic masks
 
 
 def _dataset_kwargs(root, split) -> dict:
@@ -183,9 +184,10 @@ def _dataset_kwargs(root, split) -> dict:
                 normalization=None, crop_to_breast=False, include_quality_scores=False)
 
 
-def _init_worker(kwargs: dict) -> None:
-    global _DS
+def _init_worker(kwargs: dict, mask_dir: Path | None = None) -> None:
+    global _DS, _MASK_DIR
     _DS = MamaMiaDataset(**kwargs)
+    _MASK_DIR = mask_dir
 
 
 def _case(idx: int) -> dict:
@@ -197,6 +199,10 @@ def _case(idx: int) -> dict:
         sample = _DS[idx]
         image = sample["image"].numpy()
         mask = sample["label"].numpy()[0] > 0.5
+        if _MASK_DIR is not None:
+            mask = load_nifti(_MASK_DIR / f"{pid}.nii.gz")[0] > 0.5
+            if mask.shape != image.shape[1:]:
+                raise ValueError(f"mask shape {mask.shape} != image shape {image.shape[1:]}")
         row.update(compute_features(image[0], image[1], mask, sample["spacing"]))
     except Exception as e:  # keep going; report the failure in the CSV
         row["error"] = f"{type(e).__name__}: {e}"
@@ -210,6 +216,9 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int, default=None, help="only the first N cases (for a quick test)")
     parser.add_argument("--out", type=Path, default=OUTPUT_DIR / "features.csv")
+    parser.add_argument("--masks", type=Path, default=None,
+                        help="folder of <PID>.nii.gz masks to use instead of the provided automatic masks; "
+                             "cases without a mask file there are skipped")
     args = parser.parse_args()
 
     kwargs = _dataset_kwargs(args.root, args.split)
@@ -218,8 +227,13 @@ def main() -> None:
     if ds.skipped:
         print("  skipped:", ds.skipped)
     indices = list(range(len(ds)))[: args.limit]
+    if args.masks is not None:
+        no_mask = [ds.patient_ids[i] for i in indices if not (args.masks / f"{ds.patient_ids[i]}.nii.gz").exists()]
+        indices = [i for i in indices if ds.patient_ids[i] not in set(no_mask)]
+        print(f"Masks from {args.masks}; skipped (no mask file): {no_mask}")
 
-    with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker, initargs=(kwargs,)) as pool:
+    with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker,
+                             initargs=(kwargs, args.masks)) as pool:
         rows = []
         for i, row in enumerate(pool.map(_case, indices, chunksize=2), 1):
             rows.append(row)

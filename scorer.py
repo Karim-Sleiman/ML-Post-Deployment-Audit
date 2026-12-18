@@ -14,6 +14,9 @@ Writes outputs/scorer/{scores.csv, splits.csv, models/} and outputs/scorer/revie
 
 Pipeline: median imputer -> StandardScaler -> LogisticRegression(max_iter=1000). No PCA, and
 predict() is never used: only the continuous score.
+
+Other classifiers (scorers.py, docs/experiments/09_scorers.md): fit(..., scorer=NAME) with NAME in
+SCORERS swaps only the last step; same imputer and scaler, fixed settings, no tuning.
 """
 
 from __future__ import annotations
@@ -30,12 +33,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from sklearn.base import BaseEstimator, ClassifierMixin  # noqa: E402
+from sklearn.ensemble import RandomForestClassifier  # noqa: E402
 from sklearn.impute import SimpleImputer  # noqa: E402
+from sklearn.mixture import GaussianMixture  # noqa: E402
 from sklearn.linear_model import LogisticRegression  # noqa: E402
 from sklearn.metrics import roc_auc_score, roc_curve  # noqa: E402
 from sklearn.model_selection import train_test_split  # noqa: E402
 from sklearn.pipeline import Pipeline  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
+from sklearn.svm import SVC  # noqa: E402
 
 from config import OUTPUT_DIR  # noqa: E402
 from features import FEATURE_NAMES  # noqa: E402
@@ -79,18 +86,74 @@ def load_data(features_csv: Path = FEATURES_CSV, labels_csv: Path = LABELS_CSV) 
     return df, info
 
 
-def build_model() -> Pipeline:
+SCORER_SEED = 0
+SCORERS = ("logistic", "xgboost", "svm", "random_forest", "gmm")
+GMM_MAX_COMPONENTS = 5
+
+
+class GMMBayes(BaseEstimator, ClassifierMixin):
+    """One GaussianMixture per class (full covariance, 1..max_components chosen by BIC on that
+    class's training rows); P(class | x) by Bayes' rule with the training class shares."""
+
+    def __init__(self, max_components: int = GMM_MAX_COMPONENTS, random_state: int = SCORER_SEED):
+        self.max_components = max_components
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        X, y = np.asarray(X, float), np.asarray(y)
+        self.classes_ = np.unique(y)
+        self.mixtures_, self.n_components_, self.log_prior_ = [], [], []
+        for c in self.classes_:
+            xc = X[y == c]
+            best = None
+            for k in range(1, min(self.max_components, len(xc)) + 1):
+                g = GaussianMixture(k, covariance_type="full", random_state=self.random_state).fit(xc)
+                bic = g.bic(xc)
+                if best is None or bic < best[0]:
+                    best = (bic, g)
+            self.mixtures_.append(best[1])
+            self.n_components_.append(best[1].n_components)
+            self.log_prior_.append(np.log(len(xc) / len(X)))
+        return self
+
+    def predict_proba(self, X):
+        X = np.asarray(X, float)
+        ll = np.column_stack([g.score_samples(X) + lp for g, lp in zip(self.mixtures_, self.log_prior_)])
+        ll -= ll.max(axis=1, keepdims=True)
+        p = np.exp(ll)
+        return p / p.sum(axis=1, keepdims=True)
+
+    def predict(self, X):  # required by ClassifierMixin; never used for decisions
+        return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+
+def build_classifier(scorer: str = "logistic"):
+    if scorer == "logistic":
+        return LogisticRegression(max_iter=1000)
+    if scorer == "xgboost":
+        from xgboost import XGBClassifier
+        return XGBClassifier(random_state=SCORER_SEED, n_jobs=1)   # n_jobs: speed only
+    if scorer == "svm":
+        return SVC(kernel="rbf", probability=True, random_state=SCORER_SEED)
+    if scorer == "random_forest":
+        return RandomForestClassifier(n_estimators=500, random_state=SCORER_SEED, n_jobs=1)
+    if scorer == "gmm":
+        return GMMBayes()
+    raise ValueError(f"unknown scorer {scorer!r}; expected one of {SCORERS}")
+
+
+def build_model(scorer: str = "logistic") -> Pipeline:
     return Pipeline([
         ("impute", SimpleImputer(strategy="median")),   # features are NaN for empty masks
         ("scale", StandardScaler()),
-        ("clf", LogisticRegression(max_iter=1000)),
+        ("clf", build_classifier(scorer)),
     ])
 
 
-def fit(train_df: pd.DataFrame, label_col: str) -> Pipeline:
+def fit(train_df: pd.DataFrame, label_col: str, scorer: str = "logistic") -> Pipeline:
     """Fit on rows with a non-missing label; label_col is 1 = bad mask, 0 = good mask."""
     d = train_df.dropna(subset=[label_col])
-    return build_model().fit(d[FEATURE_NAMES], d[label_col].astype(int))
+    return build_model(scorer).fit(d[FEATURE_NAMES], d[label_col].astype(int))
 
 
 def score(model: Pipeline, df: pd.DataFrame) -> np.ndarray:
